@@ -34,6 +34,7 @@ export class PokemonChampionsScraper {
   // ニュースを保存
   async saveNews(news: RankBattleNews): Promise<void> {
     await this.kv.put(`news:${news.url}`, JSON.stringify(news));
+    await this.kv.delete("all_news");
     logger.info(`保存しました: ${news.title}`, {
       title: news.title,
       url: news.url,
@@ -234,30 +235,31 @@ export class PokemonChampionsScraper {
   }
 
   // すべてのランクバトルお知らせを収集
-  async scrapeAll(): Promise<void> {
+  async scrapeAll(): Promise<AllDataJson | null> {
     logger.info("ランクバトルお知らせの収集を開始します");
 
     let newCount = 0;
     let skipCount = 0;
     let invalidCount = 0;
+    const savedNewsInRun: RankBattleNews[] = [];
+    const savedRegulationsInRun = new Map<string, PokemonInfo[]>();
 
     const newsList = await this.fetchNewsList();
     if (newsList.length === 0) {
       logger.error("お知らせ一覧の取得に失敗しました");
-      return;
+      return null;
     }
 
     const rankBattleNews = this.filterRankBattleNews(newsList);
 
     if (rankBattleNews.length === 0) {
       logger.warn("該当するランクバトルシーズン告知が見つかりませんでした");
-      return;
+      return null;
     }
 
     for (const newsItem of rankBattleNews) {
       const url = `${BASE_URL}/${newsItem.link}`;
 
-      // 既に取得済みかチェック
       if (await this.isAlreadyFetched(url)) {
         const existingNewsRaw = await this.kv.get(`news:${url}`);
         const existingNews: RankBattleNews | null = existingNewsRaw
@@ -280,39 +282,12 @@ export class PokemonChampionsScraper {
         }
 
         logger.info(`補完処理（情報不足のため再取得）: ${newsItem.title}`, { title: newsItem.title, url });
-        const news = await this.extractPageContent(newsItem);
-        if (news) {
-          await this.saveNews(news);
-          if (news.pokemonLink) {
-            const pokemonList = await this.fetchPokemonList(news.pokemonLink);
-            if (pokemonList.length > 0) {
-              await this.kv.put(
-                `regulation_pokemon:${news.regulation}`,
-                JSON.stringify(pokemonList)
-              );
-              logger.info(
-                `レギュレーション ${news.regulation} のポケモンリスト（${pokemonList.length}件）を保存しました`,
-                {
-                  regulation: news.regulation,
-                  count: pokemonList.length,
-                }
-              );
-            }
-          }
-          newCount++;
-        } else {
-          invalidCount++;
-        }
-
-        // レート制限対策
-        await new Promise((resolve) => setTimeout(resolve, 1000));
-        continue;
       }
 
-      // 新規のお知らせ
       const news = await this.extractPageContent(newsItem);
       if (news) {
         await this.saveNews(news);
+        savedNewsInRun.push(news);
         if (news.pokemonLink) {
           const pokemonList = await this.fetchPokemonList(news.pokemonLink);
           if (pokemonList.length > 0) {
@@ -320,6 +295,7 @@ export class PokemonChampionsScraper {
               `regulation_pokemon:${news.regulation}`,
               JSON.stringify(pokemonList)
             );
+            savedRegulationsInRun.set(news.regulation, pokemonList);
             logger.info(
               `レギュレーション ${news.regulation} のポケモンリスト（${pokemonList.length}件）を保存しました`,
               {
@@ -334,7 +310,6 @@ export class PokemonChampionsScraper {
         invalidCount++;
       }
 
-      // レート制限対策
       await new Promise((resolve) => setTimeout(resolve, 1000));
     }
 
@@ -344,49 +319,63 @@ export class PokemonChampionsScraper {
       invalidCount,
     });
 
-    // シーズン→レギュレーションマップおよび全データキャッシュを更新
-    await this.updateSeasonRegulationMap();
-    await this.generateAllDataJson();
-  }
+    const allNews = await this.scanSavedNews(savedNewsInRun);
+    await this.updateSeasonRegulationMap(allNews);
+    const allData = await this.generateAllDataJson(allNews, savedRegulationsInRun);
 
-  // 保存済みのニュース一覧を取得
-  async getAllSavedNews(): Promise<RankBattleNews[]> {
-    // 1. キャッシュがあれば優先
-    const cached = await this.kv.get("all_news");
-    if (cached) {
-      try {
-        return JSON.parse(cached);
-      } catch {
-        // ignore
-      }
+    if (allData.seasons.length < rankBattleNews.length) {
+      logger.warn("取得対象のシーズン数と保存済みシーズン数が一致しません", {
+        expectedCount: rankBattleNews.length,
+        savedCount: allData.seasons.length,
+      });
     }
 
-    // 2. KV list でプレフィックス news: をスキャン
+    return allData;
+  }
+
+  private async scanSavedNews(extraNews: RankBattleNews[] = []): Promise<RankBattleNews[]> {
     const listResult = await this.kv.list({ prefix: "news:" });
-    const newsList: RankBattleNews[] = [];
+    const newsByUrl = new Map<string, RankBattleNews>();
 
     for (const key of listResult.keys) {
       const itemRaw = await this.kv.get(key.name);
       if (itemRaw) {
         try {
-          newsList.push(JSON.parse(itemRaw));
+          const item: RankBattleNews = JSON.parse(itemRaw);
+          newsByUrl.set(item.url, item);
         } catch {
-          // ignore
+          logger.warn("保存済みニュースのJSON解析に失敗しました", { key: key.name });
         }
       }
     }
 
-    // シーズン名でソート
+    for (const item of extraNews) {
+      newsByUrl.set(item.url, item);
+    }
+
+    const newsList = Array.from(newsByUrl.values());
     newsList.sort((a, b) =>
       a.season.localeCompare(b.season, undefined, { numeric: true, sensitivity: "base" })
     );
 
-    // キャッシュ保存
     if (newsList.length > 0) {
       await this.kv.put("all_news", JSON.stringify(newsList));
     }
 
     return newsList;
+  }
+
+  async getAllSavedNews(): Promise<RankBattleNews[]> {
+    const cached = await this.kv.get("all_news");
+    if (cached) {
+      try {
+        return JSON.parse(cached);
+      } catch {
+        logger.warn("all_news キャッシュのJSON解析に失敗したため再構築します");
+      }
+    }
+
+    return this.scanSavedNews();
   }
 
   // 保存済みのニュース一覧を表示
@@ -425,11 +414,11 @@ export class PokemonChampionsScraper {
   }
 
   // シーズン→レギュレーションマップをKVに保存
-  async updateSeasonRegulationMap(): Promise<Record<string, string>> {
-    const newsList = await this.getAllSavedNews();
+  async updateSeasonRegulationMap(newsList?: RankBattleNews[]): Promise<Record<string, string>> {
+    const resolvedNewsList = newsList ?? (await this.getAllSavedNews());
     const seasonRegulationMap: Record<string, string> = {};
 
-    for (const news of newsList) {
+    for (const news of resolvedNewsList) {
       seasonRegulationMap[news.season] = news.regulation;
     }
 
@@ -450,8 +439,11 @@ export class PokemonChampionsScraper {
   }
 
   // 全データを含んだ単一のJSONオブジェクトを生成
-  async generateAllDataJson(): Promise<AllDataJson> {
-    const seasonsList = await this.getAllSavedNews();
+  async generateAllDataJson(
+    newsList?: RankBattleNews[],
+    extraRegulations?: Map<string, PokemonInfo[]>
+  ): Promise<AllDataJson> {
+    const seasonsList = newsList ?? (await this.getAllSavedNews());
 
     const seasons = seasonsList.map((news) => ({
       season: news.season,
@@ -489,6 +481,15 @@ export class PokemonChampionsScraper {
       };
     }
 
+    if (extraRegulations) {
+      for (const [regulation, pokemons] of extraRegulations.entries()) {
+        regulations[regulation] = {
+          url: regulationUrlMap[regulation] || "",
+          pokemons,
+        };
+      }
+    }
+
     const allData: AllDataJson = {
       seasons,
       regulations,
@@ -513,9 +514,12 @@ export class PokemonChampionsScraper {
   }
 
   // NetlifyにJSONをアップロード
-  async deployToNetlify(): Promise<void> {
-    logger.info("デプロイ前に最新のデータを取得します");
-    await this.scrapeAll();
+  async deployToNetlify(options?: { allData?: AllDataJson }): Promise<void> {
+    let allData = options?.allData ?? null;
+    if (!allData) {
+      logger.info("デプロイ前に最新のデータを取得します");
+      allData = (await this.scrapeAll()) ?? (await this.generateAllDataJson());
+    }
 
     const siteId = this.env?.NETLIFY_SITE_ID || (typeof process !== "undefined" ? process?.env?.NETLIFY_SITE_ID : undefined);
     const accessToken = this.env?.NETLIFY_ACCESS_TOKEN || (typeof process !== "undefined" ? process?.env?.NETLIFY_ACCESS_TOKEN : undefined);
@@ -528,7 +532,6 @@ export class PokemonChampionsScraper {
 
     const filesToUpload: Record<string, { bytes: Uint8Array; sha1: string }> = {};
 
-    const allData = await this.generateAllDataJson();
     const jsonString = JSON.stringify(allData, null, 2);
     const jsonBytes = new TextEncoder().encode(jsonString);
     const sha1 = await this.calculateSha1(jsonBytes);

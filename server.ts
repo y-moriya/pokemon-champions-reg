@@ -368,10 +368,10 @@ export default {
     logger.info("定期スクレイピング (Scheduled Cron) を開始します", { cron: event.cron });
     const scraper = new PokemonChampionsScraper(env.KV, env);
     try {
-      await scraper.scrapeAll();
+      const allData = await scraper.scrapeAll();
       if (env.NETLIFY_SITE_ID && env.NETLIFY_ACCESS_TOKEN) {
         logger.info("Netlifyへの自動同期デプロイを開始します");
-        await scraper.deployToNetlify();
+        await scraper.deployToNetlify(allData ? { allData } : undefined);
         logger.info("Netlifyへの自動同期デプロイが完了しました");
       }
       logger.info("定期スクレイピングが完了しました");
